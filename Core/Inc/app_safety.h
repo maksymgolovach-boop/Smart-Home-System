@@ -8,9 +8,12 @@
   *    Rank 1  PB1  ADC1_IN9   Tensiune retea (divizor 10k / 2.2k)
   *    Rank 2  PA5  ADC1_IN5   Curent ACS712-05B (divizor 10k / 20k)
   *    Rank 3  PA3  ADC1_IN3   Fum/gaz MQ-2 (divizor 10k / 20k)
-  *    Rank 4  PC3  ADC1_IN13  Temperatura LM35
+  *    Rank 4  PC3  ADC1_IN13  Temperatura LM35 (folosit doar cu TEMP_SOURCE_LM35)
   *
-  *  GPIO:  PG2 = RELAY_MAIN, PG3 = RELAY_LIGHT (avarie), PG9 = BUZZER
+  *  Temperatura (implicit): DS18B20 pe 1-Wire, PG2 (eticheta CubeMX "DS18B20")
+  *
+  *  GPIO:  RELAY_MAIN (releu 1), PG3 = RELAY_LIGHT (avarie), PG9 = BUZZER
+  *         (RELAY_MAIN a fost mutat de pe PG2, ocupat acum de DS18B20)
   *  UART6: PC6 = TX, PC7 = RX, 115200 8N1
   *
   *  Utilizare in main.c:
@@ -43,12 +46,19 @@ extern "C" {
 #define BUZZER_ACTIVE_HIGH          1
 #endif
 
+/* ============================ Sursa temperaturii ============================ */
+#define TEMP_SOURCE_LM35            0       /* analogic, ADC rank 4 (PC3)            */
+#define TEMP_SOURCE_DS18B20         1       /* digital 1-Wire, pin eticheta DS18B20   */
+#ifndef TEMP_SOURCE
+#define TEMP_SOURCE                 TEMP_SOURCE_DS18B20
+#endif
+
 /* ============================ Configurare ADC ============================== */
 #define ADC_CH_COUNT                4U
 #define ADC_IDX_VOLTAGE             0U      /* Rank 1 - PB1 (ADC1_IN9) */
 #define ADC_IDX_CURRENT             1U      /* Rank 2 - PA5 (ADC1_IN5) */
 #define ADC_IDX_SMOKE               2U      /* Rank 3 - PA3 (ADC1_IN3) */
-#define ADC_IDX_TEMP                3U      /* Rank 4 - PC3 (ADC1_IN13) */
+#define ADC_IDX_TEMP                3U      /* Rank 4 - PC3 (ADC1_IN13), doar LM35 */
 
 #define ADC_VREF_V                  3.3f
 #define ADC_FULL_SCALE              4095.0f
@@ -108,6 +118,7 @@ typedef struct
   float       voltage_v;
   float       current_a;
   float       temp_c;
+  uint8_t     temp_valid;      /* 0 = senzor de temperatura lipsa / invalid */
   float       smoke_pct;
   FaultCode_t fault;
   uint8_t     relay_on;

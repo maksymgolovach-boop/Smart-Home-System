@@ -19,16 +19,27 @@
   *     de 64 esantioane, pentru reactie rapida dar imuna la un singur varf.
   *   - Avariile se memoreaza (latch) pana la CMD,RESET_ALARM.
   *     Prioritate cod raportat: SCURTCIRCUIT(2) > INCENDIU(3) > SUPRASARCINA(1).
+  *   - Temperatura: DS18B20 pe 1-Wire (TEMP_SOURCE_DS18B20, implicit) sau
+  *     LM35 analogic (TEMP_SOURCE_LM35). Cu DS18B20, daca senzorul lipseste,
+  *     temperatura e marcata invalida: nu declanseaza alarma si in cadrul DATA
+  *     campul de temperatura este "nan".
   ******************************************************************************
   */
 #include "app_safety.h"
 #include "adc.h"
 #include "usart.h"
+#if (TEMP_SOURCE == TEMP_SOURCE_DS18B20)
+#include "ds18b20.h"
+#endif
 
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
+
+#if (TEMP_SOURCE == TEMP_SOURCE_DS18B20) && !defined(DS18B20_Pin)
+#error "TEMP_SOURCE_DS18B20: in CubeMX configureaza pinul senzorului (PG2) ca GPIO_Output, Open Drain, eticheta DS18B20, apoi regenereaza codul"
+#endif
 
 /* ============================ Definitii interne ============================ */
 #define FAULT_BIT_OVERLOAD   (1U << 0)
@@ -72,6 +83,7 @@ static float s_voltage_v;
 static float s_current_a;       /* medie 64 esantioane */
 static float s_current_fast_a;  /* medie 4 esantioane  */
 static float s_temp_c;
+static uint8_t s_temp_valid;    /* 0 = senzor lipsa / citire invalida */
 static float s_smoke_pct;
 
 /* Stare protectii / iesiri */
@@ -219,10 +231,16 @@ void App_Safety_Init(void)
   s_blink_tick       = s_init_tick;
   s_tx_request       = 0U;
 
-  /* 3. Pornire ADC + DMA circular */
+  /* 3. Senzor de temperatura */
+  s_temp_valid = 0U;
+#if (TEMP_SOURCE == TEMP_SOURCE_DS18B20)
+  DS18B20_Init(DS18B20_GPIO_Port, DS18B20_Pin);   /* pin -> open-drain, DWT */
+#endif
+
+  /* 4. Pornire ADC + DMA circular */
   adc_start();
 
-  /* 4. Receptie UART pe intrerupere, cate 1 byte */
+  /* 5. Receptie UART pe intrerupere, cate 1 byte */
   s_rx_len     = 0U;
   s_rx_discard = 0U;
   s_cmd_ready  = 0U;
@@ -256,6 +274,11 @@ void App_Safety_Process(void)
     }
   }
 
+#if (TEMP_SOURCE == TEMP_SOURCE_DS18B20)
+  /* Un singur pas 1-Wire per trecere (<= ~1 ms), conversia asteapta non-blocant */
+  DS18B20_Process(now);
+#endif
+
   update_outputs(now);
 
   /* Comanda completa primita pe UART */
@@ -281,6 +304,7 @@ void App_Safety_GetStatus(SafetyStatus_t *out)
   out->voltage_v      = s_voltage_v;
   out->current_a      = s_current_a;
   out->temp_c         = s_temp_c;
+  out->temp_valid     = s_temp_valid;
   out->smoke_pct      = s_smoke_pct;
   out->fault          = fault_code();
   out->relay_on       = s_relay_on;
@@ -375,7 +399,6 @@ static void compute_measurements(void)
   float v_volt  = adc_to_volt(movavg_mean(&s_filter[ADC_IDX_VOLTAGE]));
   float v_curr  = adc_to_volt(movavg_mean(&s_filter[ADC_IDX_CURRENT]));
   float v_smoke = adc_to_volt(movavg_mean(&s_filter[ADC_IDX_SMOKE]));
-  float v_temp  = adc_to_volt(movavg_mean(&s_filter[ADC_IDX_TEMP]));
   float v_fast  = (s_i_fast_count != 0U)
                   ? adc_to_volt((float)s_i_fast_sum / (float)s_i_fast_count)
                   : s_acs_zero_v;
@@ -384,7 +407,17 @@ static void compute_measurements(void)
   s_current_a      = (v_curr - s_acs_zero_v) / ACS_SENS_V_PER_A;
   s_current_fast_a = (v_fast - s_acs_zero_v) / ACS_SENS_V_PER_A;
   s_smoke_pct      = clampf((v_smoke / MQ2_FULL_SCALE_V) * 100.0f, 0.0f, 100.0f);
-  s_temp_c         = v_temp * LM35_DEG_PER_V;
+
+#if (TEMP_SOURCE == TEMP_SOURCE_DS18B20)
+  s_temp_valid     = DS18B20_IsValid();
+  if (s_temp_valid != 0U)
+  {
+    s_temp_c       = DS18B20_GetTempC();
+  }
+#else
+  s_temp_c         = adc_to_volt(movavg_mean(&s_filter[ADC_IDX_TEMP])) * LM35_DEG_PER_V;
+  s_temp_valid     = 1U;
+#endif
 }
 
 /* ============================ Protectii ==================================== */
@@ -424,11 +457,12 @@ static void run_protections(uint32_t now)
   }
 
   /* --- 3. Incendiu: fum > 50 % SAU temperatura > 30 C --------------------- */
+  /*     (temperatura conteaza doar daca senzorul da o valoare valida)        */
   if ((s_fault_flags & FAULT_BIT_FIRE) == 0U)
   {
     uint8_t smoke_enabled = ((now - s_init_tick) >= MQ2_WARMUP_MS) ? 1U : 0U;
     uint8_t fire_cond = ((smoke_enabled && (s_smoke_pct > SMOKE_ALARM_PCT)) ||
-                         (s_temp_c > TEMP_ALARM_C)) ? 1U : 0U;
+                         ((s_temp_valid != 0U) && (s_temp_c > TEMP_ALARM_C))) ? 1U : 0U;
 
     if (fire_cond != 0U)
     {
@@ -592,9 +626,20 @@ static void telemetry_task(uint32_t now)
   FaultCode_t code = fault_code();
   float i_disp = (fabsf(s_current_a) < CURRENT_DISPLAY_DEADBAND_A) ? 0.0f : s_current_a;
   unsigned smoke = (unsigned)(s_smoke_pct + 0.5f);
+  char temp_txt[12];
 
-  int n = snprintf(s_tx_buf, sizeof(s_tx_buf), "DATA,%.2f,%.2f,%.1f,%u,%d,%u\n",
-                   (double)s_voltage_v, (double)i_disp, (double)s_temp_c,
+  /* Senzor de temperatura lipsa / invalid -> "nan" (ESP32 il trateaza ca "fara date") */
+  if (s_temp_valid != 0U)
+  {
+    (void)snprintf(temp_txt, sizeof(temp_txt), "%.1f", (double)s_temp_c);
+  }
+  else
+  {
+    (void)strcpy(temp_txt, "nan");
+  }
+
+  int n = snprintf(s_tx_buf, sizeof(s_tx_buf), "DATA,%.2f,%.2f,%s,%u,%d,%u\n",
+                   (double)s_voltage_v, (double)i_disp, temp_txt,
                    smoke, (int)code, (unsigned)s_relay_on);
 
   if ((n > 0) && ((size_t)n < sizeof(s_tx_buf)))
