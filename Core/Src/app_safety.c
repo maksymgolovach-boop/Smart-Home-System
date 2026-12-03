@@ -9,6 +9,7 @@
   *    2. CALIBRATING: 200 esantioane cu releul decuplat -> offset zero ACS712
   *       RUNNING    : protectii + iesiri (buzzer, lumina intermitenta)
   *    3. proceseaza comenzile primite pe UART (linie terminata cu '\n')
+  *       si raspunde la fiecare cu ACK,... sau NAK,...,<motiv>
   *    4. trimite DATA,... la 500 ms sau imediat la schimbarea starii
   *
   *  Note de proiectare:
@@ -113,7 +114,9 @@ static volatile uint8_t  s_cmd_ready;
 static volatile uint8_t  s_rx_rearm;
 
 /* UART TX */
-static char s_tx_buf[UART_TX_BUF_LEN];
+static char    s_tx_buf[UART_TX_BUF_LEN];
+static char    s_reply_buf[UART_REPLY_BUF_LEN];   /* raspuns ACK/NAK in asteptare */
+static uint8_t s_reply_len;                       /* 0 = niciun raspuns de trimis */
 
 /* ============================ Prototipuri ================================== */
 static void        adc_start(void);
@@ -126,6 +129,7 @@ static void        raise_fault(uint8_t bit, uint32_t now);
 static void        clear_all_faults(void);
 static FaultCode_t fault_code(void);
 static void        process_command(char *line);
+static void        queue_reply(const char *text);
 static void        telemetry_task(uint32_t now);
 static void        uart_rx_arm(void);
 
@@ -244,6 +248,7 @@ void App_Safety_Init(void)
   s_rx_len     = 0U;
   s_rx_discard = 0U;
   s_cmd_ready  = 0U;
+  s_reply_len  = 0U;
   uart_rx_arm();
 }
 
@@ -282,7 +287,8 @@ void App_Safety_Process(void)
   update_outputs(now);
 
   /* Comanda completa primita pe UART */
-  if (s_cmd_ready != 0U)
+  /* (o comanda noua se preia doar dupa ce raspunsul precedent a fost trimis) */
+  if ((s_cmd_ready != 0U) && (s_reply_len == 0U))
   {
     char line[UART_RX_LINE_MAX];
     __DMB();
@@ -561,37 +567,51 @@ static void process_command(char *line)
   {
     line[--len] = '\0';
   }
-  if (len == 0U)
+  if ((len == 0U) || (strncmp(line, "CMD,", 4) != 0))
   {
-    return;
+    return;                         /* nu e o comanda: ignorata, fara raspuns */
   }
 
   if (strcmp(line, "CMD,RESET_ALARM") == 0)
   {
-    if (s_state == APP_STATE_RUNNING)
+    if (s_state != APP_STATE_RUNNING)
     {
-      clear_all_faults();
+      queue_reply("NAK,RESET_ALARM,BUSY");      /* inca in calibrare */
     }
-    s_tx_request = 1U;
+    else
+    {
+      clear_all_faults();                       /* sterge avariile, recupleaza releul */
+      queue_reply("ACK,RESET_ALARM");
+    }
   }
   else if (strncmp(line, "CMD,RELAY,", 10) == 0)
   {
     const char *arg = &line[10];
 
-    /* Comanda manuala permisa doar fara avarie si dupa calibrare */
-    if ((s_state == APP_STATE_RUNNING) && (fault_code() == FAULT_NONE))
+    if ((strcmp(arg, "0") != 0) && (strcmp(arg, "1") != 0))
     {
-      if (strcmp(arg, "1") == 0)
-      {
-        relay_set(1U);
-      }
-      else if (strcmp(arg, "0") == 0)
-      {
-        relay_set(0U);
-        s_overload_timing = 0U;
-      }
+      queue_reply("NAK,RELAY,BADARG");
     }
-    s_tx_request = 1U;              /* ESP32 vede starea reala a releului */
+    else if (s_state != APP_STATE_RUNNING)
+    {
+      queue_reply("NAK,RELAY,BUSY");           /* inca in calibrare */
+    }
+    else if (arg[0] == '0')
+    {
+      /* Decuplarea e directia sigura: permisa intotdeauna, chiar si cu avarie */
+      relay_set(0U);
+      s_overload_timing = 0U;
+      queue_reply("ACK,RELAY,0");
+    }
+    else if (fault_code() != FAULT_NONE)
+    {
+      queue_reply("NAK,RELAY,FAULT");           /* intai CMD,RESET_ALARM */
+    }
+    else
+    {
+      relay_set(1U);
+      queue_reply("ACK,RELAY,1");
+    }
   }
   else if (strncmp(line, "CMD,SET_IMAX,", 13) == 0)
   {
@@ -602,17 +622,49 @@ static void process_command(char *line)
     if ((end != arg) && (*end == '\0') && isfinite(val) &&
         (val >= I_OVERLOAD_MIN) && (val < I_SHORT_MAX))
     {
+      char txt[32];
       s_i_overload_max  = val;
       s_overload_timing = 0U;
+      (void)snprintf(txt, sizeof(txt), "ACK,SET_IMAX,%.2f", (double)val);
+      queue_reply(txt);
     }
-    s_tx_request = 1U;
+    else
+    {
+      queue_reply("NAK,SET_IMAX,BADARG");
+    }
   }
-  /* comenzile necunoscute sunt ignorate */
+  else
+  {
+    queue_reply("NAK,UNKNOWN");
+  }
+
+  s_tx_request = 1U;                /* dupa raspuns urmeaza imediat un cadru DATA */
+}
+
+static void queue_reply(const char *text)
+{
+  int n = snprintf(s_reply_buf, sizeof(s_reply_buf), "%s\n", text);
+  s_reply_len = ((n > 0) && ((size_t)n < sizeof(s_reply_buf))) ? (uint8_t)n : 0U;
 }
 
 /* ============================ Telemetrie =================================== */
 static void telemetry_task(uint32_t now)
 {
+  /* 1. Raspunsul ACK/NAK are prioritate fata de cadrul DATA */
+  if (s_reply_len != 0U)
+  {
+    if (huart6.gState == HAL_UART_STATE_READY)
+    {
+      memcpy(s_tx_buf, s_reply_buf, s_reply_len);
+      if (HAL_UART_Transmit_IT(&huart6, (uint8_t *)s_tx_buf, s_reply_len) == HAL_OK)
+      {
+        s_reply_len = 0U;
+      }
+    }
+    return;
+  }
+
+  /* 2. Cadrul DATA periodic / la schimbare */
   if ((s_tx_request == 0U) && ((now - s_last_tx_tick) < TELEMETRY_PERIOD_MS))
   {
     return;

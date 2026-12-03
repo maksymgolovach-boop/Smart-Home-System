@@ -1,7 +1,7 @@
 # Sistem_SmartHome — How the firmware works & where to change it
 
 Board: **STM32F429I-DISC1** (STM32F429ZIT6, Cortex-M4F @ 180 MHz) · STM32 HAL · STM32CubeMX 6.19 · STM32CubeIDE 2.3 (CMake + Ninja)
-Last updated: 2026-12-02 (pinout v3: temperature = DS18B20 on PG2 · relay 1 moves off PG2 · voltage PB1, current PA5, buzzer PG9)
+Last updated: 2026-12-03 (pinout v3: DS18B20 on PG2, relay 1 on PD7, voltage PB1, current PA5, buzzer PG9 · ACK/NAK replies to UART commands)
 
 ---
 
@@ -14,7 +14,7 @@ The STM32 is the **real-time safety controller** of the smart-home demo. It does
 3. **Talks to the ESP32** over UART. It sends a telemetry line every 500 ms and accepts commands. The ESP32 hosts the web interface.
 
 ```
- Sensors ──► ADC1 (DMA circular) ──► STM32F429 ──► RELAY_MAIN  Relay 1 (main power, new pin, e.g. PD7)
+ Sensors ──► ADC1 (DMA circular) ──► STM32F429 ──► PD7  Relay 1 (main power, RELAY_MAIN)
  12V div  PB1  (ADC1_IN9)              │      ──► PG3  Relay 2 (hazard light)
  ACS712   PA5  (ADC1_IN5)              │      ──► PG9  Buzzer
  MQ-2     PA3  (ADC1_IN3)              │
@@ -32,7 +32,7 @@ The STM32 is the **real-time safety controller** of the smart-home demo. It does
 | PA3 | `Fum MQ-2` | MQ-2 via 10 k / 20 k divider | 3 (IN3) | LCD data input B5 (display only listens) |
 | PG2 | `DS18B20` | **DS18B20 temperature module, 1-Wire**, GPIO_Output **Open Drain**, starts High (released) | – | nothing |
 | PC3 | `Temperatura LM35` | LM35, **not used** while `TEMP_SOURCE = TEMP_SOURCE_DS18B20` (channel still sampled, value ignored) | 4 (IN13) | nothing (free pin) |
-| new pin, e.g. **PD7** | `RELAY_MAIN` | Relay 1, output, starts **High** (= off, active-low module). **Moved off PG2** | – | nothing |
+| PD7 | `RELAY_MAIN` | Relay 1, output, starts **High** (= off, active-low module). Moved here from PG2 | – | nothing |
 | PG3 | `RELAY_LIGHT` | Relay 2 / hazard light, starts **High** (= off) | – | nothing |
 | PG9 | `BUZZER` | Buzzer, output, starts **Low** (= off, active-high) | – | nothing |
 | PC6 | `USART6RX_ESP32` | USART6_TX → ESP32 RX | – | LCD HSYNC input |
@@ -41,7 +41,7 @@ The STM32 is the **real-time safety controller** of the smart-home demo. It does
 
 The previous pins PA1/PA2 (gyroscope interrupt outputs) and PD11 (LCD TE output) are **no longer used**.
 
-> ⚠️ **CubeMX change still to do** (see §6.11): PG2 → `DS18B20` (GPIO_Output, Open Drain, High) and `RELAY_MAIN` → a free pin. Until then the build **stops with a clear `#error`** telling you exactly this, so the relay pin can never be driven as a 1-Wire line by mistake.
+> The build checks that a `DS18B20` pin label exists. If it's ever missing (e.g. after a CubeMX mistake), the build **stops with a clear `#error`**, so a relay pin can never be driven as a 1-Wire line by mistake.
 
 ---
 
@@ -52,14 +52,15 @@ The previous pins PA1/PA2 (gyroscope interrupt outputs) and PD11 (LCD TE output)
 | CubeMX configuration (ADC1+DMA, USART6 + IRQ, GPIO, 180 MHz clock) | ✅ Done, pinout v2 |
 | Application code `app_safety.c/.h`, hooked into `main.c` | ✅ Done |
 | DS18B20 driver `ds18b20.c/.h` (non-blocking 1-Wire) + integration | ✅ Written, compile-checked, logic tested in a PC simulation · ❌ not yet tested on hardware |
-| CubeMX: PG2 → `DS18B20`, `RELAY_MAIN` → new pin | ⚠️ **To do** (§6.11) – build fails with `#error` until done |
+| CubeMX: PG2 → `DS18B20` (open-drain), `RELAY_MAIN` → PD7 | ✅ Done and regenerated |
+| ACK/NAK replies to UART commands (for admin relay control from the website) | ✅ Written, compile-checked, tested in a PC simulation |
 | Build (Debug, GCC 14.3) | ✅ Built before the pin move (~41 KB flash, ~2 KB RAM). **Rebuild after regenerating** |
 | Logic tested in a PC simulation (calibration, overload 2 s, short 4 ms, fire, all commands) | ✅ Passed |
 | Power-on levels: relays High (off), buzzer Low (off) | ✅ Set in CubeMX |
 | Pin conflicts with gyroscope / LCD TE | ✅ Resolved by the pin move |
 | Tested on real hardware | ❌ **Not yet** |
 | ESP32 firmware / web UI | ❌ Not part of this project |
-| Git | ✅ `app_safety` module committed and pushed · ⚠️ pin changes, DS18B20 driver and doc updates not committed yet |
+| Git | ✅ `app_safety` module committed and pushed · ⚠️ pin changes, DS18B20 driver, ACK/NAK and doc updates not committed yet |
 
 ---
 
@@ -201,11 +202,19 @@ DATA,12.04,0.83,nan,10,0,1      ← temperature sensor missing / not ready yet
 
 | Command | Effect |
 |---|---|
-| `CMD,RESET_ALARM` | Clears all faults, stops the buzzer and light, switches relay 1 on |
-| `CMD,RELAY,1` / `CMD,RELAY,0` | Manual relay 1. Ignored while a fault is active or during calibration |
-| `CMD,SET_IMAX,2.20` | New overload threshold. Accepted only if 0.10 ≤ value < 3.50 |
+| Command | Effect | Reply |
+|---|---|---|
+| `CMD,RESET_ALARM` | Clears all faults, stops the buzzer and light, switches relay 1 on | `ACK,RESET_ALARM` · `NAK,RESET_ALARM,BUSY` (still calibrating) |
+| `CMD,RELAY,0` | Opens relay 1. **Always allowed** (the safe direction), even with a fault latched; only refused during calibration | `ACK,RELAY,0` · `NAK,RELAY,BUSY` |
+| `CMD,RELAY,1` | Closes relay 1. Refused while any fault is latched (reset first) or during calibration | `ACK,RELAY,1` · `NAK,RELAY,FAULT` · `NAK,RELAY,BUSY` |
+| `CMD,RELAY,<other>` | – | `NAK,RELAY,BADARG` |
+| `CMD,SET_IMAX,2.20` | New overload threshold. Accepted only if 0.10 ≤ value < 3.50. **The ESP32 website never sends this**; it's for lab/debug use only | `ACK,SET_IMAX,2.20` · `NAK,SET_IMAX,BADARG` |
+| any other `CMD,...` | – | `NAK,UNKNOWN` |
 
-A trailing `\r` is ignored (`\r\n` works). Unknown commands are ignored. Lines longer than 63 characters are dropped.
+- **Every command gets exactly one reply line**, sent within a few ms and followed immediately by a fresh `DATA` line with the new state. Lines that don't start with `CMD,` are ignored silently.
+- The reply is queued in its own buffer (`s_reply_buf`) and sent before the next `DATA` line. A new command is only taken from the UART after the previous reply has gone out.
+- A trailing `\r` is ignored (`\r\n` works). Lines longer than 63 characters are dropped.
+- **Who may send commands** (admin account only, never `SET_IMAX`) is decided on the **ESP32**. The STM32 doesn't know about users. It just stays the safety authority and refuses unsafe commands. See `ESP32_SESSION_PROMPT.md` in the Website folder.
 Reception happens byte by byte in `HAL_UART_RxCpltCallback`. A finished line is copied to a buffer and parsed in the main loop, not in the interrupt.
 
 ---
@@ -308,13 +317,20 @@ The commands are a simple `if / else if` chain. Add a new branch before the clos
     if ((end != arg) && (*end == '\0') && isfinite(val) && (val > 0.0f) && (val < 120.0f))
     {
       s_temp_alarm_c = val;      /* make TEMP_ALARM_C a static variable first, like s_i_overload_max */
+      queue_reply("ACK,SET_TEMP");
     }
-    s_tx_request = 1U;           /* reply with a fresh DATA line */
+    else
+    {
+      queue_reply("NAK,SET_TEMP,BADARG");
+    }
   }
-  /* comenzile necunoscute sunt ignorate */
+  else
+  {
+    queue_reply("NAK,UNKNOWN");
+  }
 ```
 
-Always validate the value (`end` pointer, `isfinite`, range) before using it.
+Always validate the value (`end` pointer, `isfinite`, range) before using it. Every branch must call `queue_reply()` exactly once (reply text without `\n`, max 30 characters). The function sets `s_tx_request` at the end, so a fresh `DATA` line follows automatically.
 
 ### 6.6 Changing the telemetry line — `Core/Src/app_safety.c`, `telemetry_task()`
 
@@ -383,9 +399,9 @@ target_link_options(${CMAKE_PROJECT_NAME} PRIVATE -u _printf_float)   # keep: fl
 
 Headers in `Core/Inc` are found automatically.
 
-### 6.11 DS18B20 on PG2 — the CubeMX change to make now
+### 6.11 DS18B20 on PG2 — the CubeMX setup (✅ done: relay on PD7)
 
-PG2 used to be `RELAY_MAIN`. Now the DS18B20 module sits on it, so relay 1 needs another pin:
+PG2 used to be `RELAY_MAIN`. Now the DS18B20 module sits on it, so relay 1 moved to PD7. This is how it was set up; repeat it if you ever move the sensor or the relay:
 
 1. **Relay 1 → new pin.**
    - Click PG2's current function and set it to *Reset_State*.
@@ -437,16 +453,15 @@ With the LM35 setting, the `#error` check, the DS18B20 driver calls and the `nan
 
 ## 8. Known issues / TODO
 
-1. **Do the CubeMX change for the DS18B20 / relay** (§6.11). The project won't build until it's done.
-2. **Hardware bring-up not done yet.** Verify the relay module and buzzer polarity, the zero calibration, the real divider ratios and the DS18B20 readings (§7).
-3. **Commit:** `.ioc`, the generated files, `ds18b20.c/.h`, `app_safety.c/.h`, `CMakeLists.txt` and the docs:
-   `git add . && git commit -m "DS18B20 on PG2, relay moved, V/I on PB1/PA5, buzzer PG9" && git push`
-4. **LCD-shared pins (accepted for now):** PA3 (smoke), PB1 (voltage), PC6/PC7 (UART6) are also wired to LCD **inputs**. They work as long as the LCD isn't driven by the LTDC controller.
+1. **Hardware bring-up not done yet.** Verify the relay module and buzzer polarity, the zero calibration, the real divider ratios and the DS18B20 readings (§7).
+   Also move the relay module's IN1 wire to **PD7**.
+2. **Commit:** `.ioc`, the generated files, `ds18b20.c/.h`, `app_safety.c/.h`, `CMakeLists.txt` and the docs:
+   `git add . && git commit -m "DS18B20 on PG2, relay on PD7, ACK/NAK replies" && git push`
+3. **LCD-shared pins (accepted for now):** PA3 (smoke), PB1 (voltage), PC6/PC7 (UART6) are also wired to LCD **inputs**. They work as long as the LCD isn't driven by the LTDC controller.
    - If you later show an image on the LCD, those four pins must move.
-   - Other free digital pins on this board (per UM1670): PB4, PB7, PC8, PC11, PC12, PD2, PD4, PD5, PD7, PE2–PE6. Avoid PC13, which can only drive a small current.
+   - Other free digital pins on this board (per UM1670): PB4, PB7, PC8, PC11, PC12, PD2, PD4, PD5, PE2–PE6 (PD7 is now relay 1). Avoid PC13, which can only drive a small current.
    - The only remaining fully free analog pin is PF6, which is on ADC3.
-5. **Optional improvements:**
+4. **Optional improvements:**
    - Independent watchdog (IWDG), so a firmware hang can't leave the relay on.
    - Store `i_overload_max` in flash.
-   - ACK/ERR replies to commands.
    - A checksum on UART lines.

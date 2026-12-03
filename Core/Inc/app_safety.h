@@ -103,6 +103,7 @@ extern "C" {
 #define TELEMETRY_PERIOD_MS         500U
 #define UART_RX_LINE_MAX            64U
 #define UART_TX_BUF_LEN             96U
+#define UART_REPLY_BUF_LEN          32U     /* "ACK,..."/"NAK,...,<motiv>\n" */
 
 /* ============================ Tipuri publice =============================== */
 typedef enum

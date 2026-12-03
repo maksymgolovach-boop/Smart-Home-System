@@ -64,8 +64,8 @@ Increment Address: Memory ✔ / Peripheral ✘, Data Width: **Half Word / Half W
 
 | Pin | User Label | Mode | Pull | Speed | GPIO output level | Stare |
 |---|---|---|---|---|---|---|
-| PG2 | **`DS18B20`** | **Output Open Drain** | Pull-up | High | **High** (linie 1-Wire eliberată) | ⚠️ de făcut (acum e `RELAY_MAIN`) |
-| pin nou, ex. **PD7** | **`RELAY_MAIN`** | Output Push Pull | No pull | Low | **High** (releu decuplat, `RELAY_ACTIVE_LOW 1`) | ⚠️ de făcut (mutat de pe PG2) |
+| PG2 | **`DS18B20`** | **Output Open Drain** | No pull (driverul activează pull-up; modulul are 4.7 kΩ) | Low | **High** (linie 1-Wire eliberată) | ✅ |
+| PD7 | **`RELAY_MAIN`** | Output Push Pull | No pull | Low | **High** (releu decuplat, `RELAY_ACTIVE_LOW 1`) | ✅ (mutat de pe PG2) |
 | PG3 | `RELAY_LIGHT` | Output Push Pull | No pull | Low | **High** (releu decuplat) | ✅ |
 | PG9 | `BUZZER` | Output Push Pull | No pull | Low | **Low** (buzzer oprit, `BUZZER_ACTIVE_HIGH 1`) | ✅ |
 
@@ -123,7 +123,7 @@ Motivul: PA1/PA2 sunt legate pe placă la ieșirile INT1/INT2 ale giroscopului, 
 
 | Pin | Conectat pe placă la | Efect |
 |---|---|---|
-| PA5 (Curent), PC3 (LM35, nefolosit), PG2 (DS18B20), PG3, PG9, PD7 (RELAY_MAIN propus) | nimic (pini liberi) | ✅ fără conflict |
+| PA5 (Curent), PC3 (LM35, nefolosit), PG2 (DS18B20), PG3, PG9, PD7 (RELAY_MAIN) | nimic (pini liberi) | ✅ fără conflict |
 | PB1 (Tensiune) | LCD R6 (intrare LCD) | ✅ acceptabil cât timp LCD-ul nu e folosit cu LTDC |
 | PA3 (Fum) | LCD B5 (intrare LCD) | ✅ acceptabil cât timp LCD-ul nu e folosit cu LTDC |
 | PC6 / PC7 (UART6) | LCD HSYNC / G6 (intrări LCD) | ✅ funcționează; LCD-ul poate afișa artefacte |
@@ -138,6 +138,7 @@ Dacă muți un canal ADC, păstrează **ordinea rank-urilor** (1 = tensiune, 2 =
 - Filtrare: medie mobilă pe 64 de eșantioane (1 kHz) pe fiecare canal. Scurtcircuitul se evaluează pe o fereastră de 4 ms (reacție măsurată în simulare: 4 ms).
 - Avariile rămân memorate până la `CMD,RESET_ALARM`. Codul raportat respectă prioritatea **2 (scurtcircuit) > 3 (incendiu) > 1 (suprasarcină)**.
 - Temperatura vine de la DS18B20 (PG2, 1-Wire, citire la 1 s, non-blocant, CRC). Dacă senzorul lipsește, temperatura e invalidă: nu declanșează alarma și apare ca `nan` în cadrul `DATA`.
+- Fiecare comandă UART primește un singur răspuns: `ACK,...` sau `NAK,...,<motiv>` (FAULT / BUSY / BADARG / UNKNOWN), urmat imediat de un cadru `DATA`. `CMD,RELAY,0` (decuplare) e permisă oricând după calibrare, chiar și cu avarie activă.
 - Incendiul nu decuplează `RELAY_MAIN` (conform specificației), ci pornește buzzerul și lumina PG3 intermitentă la 300 ms.
 - Parametri suplimentari în `app_safety.h`, ușor de schimbat:
   - `FIRE_CONFIRM_MS = 500`: anti-zgomot pentru alarma de incendiu;
